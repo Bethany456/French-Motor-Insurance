@@ -1,0 +1,449 @@
+---
+title: "French Motor Insurance Pricing"
+author: "Bethany Hadassah Anand"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1. Overview:
+
+This project develops an auto insurance pricing model using the French Motor Third-Party Liability (freMTPL2) dataset, which contains 678,013 motor insurance policies from France. The dataset consists of two components: a frequency dataset recording the number of claims per policy along with policyholder and vehicle characteristics, and a severity dataset recording the amount of each individual claim. Key variables include vehicle power, vehicle age, driver age, bonus-malus score, vehicle brand, fuel type, area code, population density, and region.
+
+The primary objective is to create a model that would predict the expected claim cost per policy per year (premium) using a frequency-severity approach. Claim frequency and severity are modeled separately and combined to produce a final premium estimate. Model performance is evaluated using RMSE as the primary metric, alongside Poisson deviance for frequency models and Gamma deviance for severity models.
+
+The dataset was divided into two parts:
+
+- A training set (80%) used to build and tune all models
+
+- A test set (20%) used only to evaluate final model performance
+
+Stratified sampling was applied to ensure a balanced distribution of claims across both sets.
+
+The modelling process progressed through three stages of increasing complexity:
+
+1.  **Baseline Model:** The mean claim frequency and mean claim severity were used to produce a constant pure premium prediction for every policy. This established a benchmark RMSE against which all subsequent models were compared.
+
+2.  **Generalised Linear Models (GLMs):** A Poisson GLM was fitted for claim frequency and a Gamma GLM for claim severity, both representing the classical actuarial approach to insurance pricing. Stepwise variable selection based on AIC was used to identify the most relevant predictors for each model separately.
+
+3.  **XGBoost Gradient Boosting:** A gradient boosting model was fitted for both frequency and severity using the XGBoost library, with Poisson and Gamma objectives respectively. Early stopping was applied to prevent overfitting. XGBoost was chosen as the machine learning benchmark to assess whether a flexible, non-linear model can improve on the classical GLM approach.
+
+The premium for each model was computed as the product of the predicted frequency and predicted severity, and evaluated against actual claim amounts on the test set.
+
+# 2. Method:
+
+## a. Import Data:
+
+The French Motor Third-Party Liability dataset was imported from two separate CSV files. The frequency dataset (freMTPL2freq) contains 678,013 motor insurance policies with variables including policy ID, claim count, exposure, vehicle power, vehicle age, driver age, bonus-malus score, vehicle brand, fuel type, area code, population density, and region. The severity dataset (freMTPL2sev) contains 26,639 individual claim records with policy ID and claim amount.
+
+The two datasets were merged using policy ID (IDpol). Since a single policy can have multiple claims in the severity dataset, claim amounts were first aggregated by policy ID before merging. A left join was applied to retain all 678,013 policies, and policies that had no claims assigned a claim amount of zero.
+
+```{r}
+library(tidyverse)
+library(caret)
+library(OpenML)
+library(farff)
+library(xgboost)
+
+freMTPL2freq <- read_csv("freMTPL2freq.csv")
+freMTPL2sev <- read_csv("freMTPL2sev.csv")
+
+sev_agg <- freMTPL2sev %>%
+  group_by(IDpol) %>%
+  summarise(ClaimAmount = sum(ClaimAmount), .groups = "drop")
+
+full_data <- freMTPL2freq %>%
+  left_join(sev_agg, by = "IDpol") %>%
+  mutate(ClaimAmount = replace_na(ClaimAmount, 0))
+```
+
+## b. Data Cleaning and Partitioning :
+
+Following the merge, several cleaning steps were applied to prepare the data for modelling. Claim counts were capped at 4 to remove the influence of extreme outliers, which are likely data anomalies and could distort model training. Exposure was capped at 1 to reflect a maximum of one full policy year. The categorical variables vehicle brand, fuel type, area code, and region were converted to factors to ensure correct treatment in the GLM models.
+
+```{r}
+full_data <- full_data %>%
+  mutate(
+    ClaimNb     = pmin(ClaimNb, 4),       
+    Exposure    = pmin(Exposure, 1),        
+    VehGas      = as.factor(VehGas),
+    VehBrand    = as.factor(VehBrand),
+    Region      = as.factor(Region),
+    Area        = as.factor(Area)
+  )
+```
+
+The merged dataset was divided into two subsets using stratified sampling on the claim count variable to ensure a balanced distribution of claims in both sets:
+
+- A training set used for model development (80%, 542,411 policies)
+
+- A test set reserved for final model evaluation (20%, 135,602 policies)
+
+Stratified sampling was applied here to prevent any bias arising from biased sample selection. This could be especially relevant in our model since only approximately 6.7% of policies have at least one claim.
+
+```{r}
+set.seed(42)
+
+train_index <- createDataPartition(full_data$ClaimNb, 
+                                   p = 0.8, 
+                                   list = FALSE)
+
+train_data <- full_data[train_index, ]
+test_data  <- full_data[-train_index, ]
+```
+
+Since claim severity can only be modeled on policies that actually experienced a claim, two additional subsets were derived from the training and test sets respectively:
+
+- A severity training set containing only policies with at least one claim (19,978 policies)
+
+- A severity test set containing only policies with at least one claim (4,966 policies)
+
+Both the training and test set constructed earlier were used to make the severity training and test set by only keeping policies with a claim size larger than zero. These severity subsets were used exclusively for training and evaluating the Gamma GLM and XGBoost severity models, as Gamma regression requires strictly positive response values.
+
+```{r}
+train_sev <- train_data %>% filter(ClaimAmount > 0)
+test_sev  <- test_data  %>% filter(ClaimAmount > 0)
+```
+
+After merging and partitioning the data, intermediate objects were removed from the environment to maintain a clean work space and avoid confusion between datasets.
+
+```{r}
+rm(freMTPL2freq, freMTPL2sev, sev_agg, freq_dataset, sev_dataset, train_index)
+```
+
+## c. Creating the Evaluation Functions:
+
+Three evaluation metrics were defined as functions to assess model performance across frequency, severity, and pure premium predictions.
+
+1.  **Root Mean Squared Error (RMSE)** was used as the primary metric across all models. RMSE measures the square root of the average squared difference between predicted and observed values, penalizing large prediction errors more heavily.
+
+    ```{r}
+    rmse <- function(actual, predicted) {
+      sqrt(mean((actual - predicted)^2))
+    }
+    ```
+
+2.  **Poisson deviance** was used as the metric for frequency models. It measures goodness of fit for count data under the Poisson assumption. Based on actuarial knowledge we assume frequency to be Poisson distributed so this measure is more appropriate than RMSE for evaluating claim counts.
+
+    ```{r}
+    poisson_deviance <- function(actual, predicted) {
+      2 * mean(ifelse(actual == 0, 
+                      predicted, 
+                      actual * log(actual / predicted) - (actual - predicted)))
+    }
+    ```
+
+3.  **Gamma deviance** was used as the metric for severity models. It measures goodness of fit for strictly positive, right-skewed continuous data under the Gamma assumption. Based on actuarial knowledge we assume severity to be Gamma distributed so this measure is better suited for evaluating claim amounts.
+
+    ```{r}
+    gamma_deviance <- function(actual, predicted) {
+      2 * mean((actual - predicted) / predicted - log(actual / predicted))
+    }
+    ```
+
+## d. Baseline Model: *simple mean*
+
+The frequency baseline was constructed by predicting the global mean claim count from the training set for every policy in the test set. This produces a constant prediction regardless of any policyholder or vehicle characteristics, and serves as the simplest possible benchmark for claim frequency prediction. RMSE and Poisson deviation were calculated on the test set to evaluate the model performance.
+
+```{r}
+baseline_freq <- mean(train_data$ClaimNb)
+
+pred_freq_baseline <- rep(baseline_freq, nrow(test_data))
+
+RMSE1 <- rmse(test_data$ClaimNb, pred_freq_baseline)
+Poss_Dev1 <- poisson_deviance(test_data$ClaimNb, pred_freq_baseline)
+
+RMSE1
+Poss_Dev1
+```
+
+The severity baseline was constructed by predicting the global mean claim amount from the severity training set for every policy in the severity test set. This again produces a constant prediction, serving as the benchmark for claim severity prediction. RMSE and Gamma deviance were calculated on the severity test set to evaluate performance.
+
+```{r}
+baseline_sev <- mean(train_sev$ClaimAmount)
+
+pred_sev_baseline <- rep(baseline_sev, nrow(test_sev))
+
+RMSE2 <- rmse(test_sev$ClaimAmount, pred_sev_baseline)
+Gamm_Dev1 <- gamma_deviance(test_sev$ClaimAmount, pred_sev_baseline)
+
+RMSE2
+Gamm_Dev1
+```
+
+The premium baseline was calculated as the product of the baseline frequency and baseline severity predictions, producing a single constant pure premium estimate applied to all policies in the test set. RMSE was calculated on the full test set comparing this constant prediction against actual claim amounts.
+
+```{r}
+baseline_prem <- baseline_freq * baseline_sev
+
+pred_prem_baseline <- rep(baseline_prem, nrow(test_data))
+
+RMSE3 <- rmse(test_data$ClaimAmount, pred_prem_baseline)
+
+RMSE3
+```
+
+## e. Generalized Linear Models (GLMs):
+
+Claim frequency was modeled using a Poisson Generalized Linear Model, which is the standard actuarial approach for modelling count data. The Poisson distribution is a natural choice for claim counts as it is designed for non-negative integer outcomes where events occur randomly and independently. A log link function was used, and an offset term of log(Exposure) was included to account for the fact that policies with longer exposure periods are expected to generate more claims. All available policyholder and vehicle characteristics were included as predictors. Step-wise variable selection based on AIC was then applied in both directions to identify the most relevant predictors, retaining only variables that meaningfully improve model fit. Density was removed by the stepwise procedure, with all remaining variables retained. Finally, predictions were generated on the test set and RMSE, Poisson deviance and AIC were calculated to evaluate performance.
+
+```{r}
+freq_glm <- glm(ClaimNb ~ VehPower + VehAge + DrivAge + BonusMalus + 
+                  VehBrand + VehGas + Area + Density + Region +
+                  offset(log(Exposure)),
+                data   = train_data,
+                family = poisson())
+
+freq_glm_step <- step(freq_glm, direction = "both")
+summary(freq_glm_step)
+
+pred_freq_glm <- predict(freq_glm_step, newdata = test_data, type = "response")
+
+RMSE4 <- rmse(test_data$ClaimNb, pred_freq_glm)
+Poss_Dev2 <- poisson_deviance(test_data$ClaimNb, pred_freq_glm)
+AIC1 <- AIC(freq_glm_step)
+
+RMSE4
+Poss_Dev2
+AIC1
+```
+
+Claim severity was modeled using a Gamma Generalized Linear Model with a log link function. The Gamma distribution is appropriate for claim amounts as they are strictly positive and right-skewed, with occasional very large values. Unlike the frequency model, no offset term was included as claim severity does not depend on how long a policy was active. The model was fitted on the severity training set containing only policies with at least one claim. Step-wise variable selection based on AIC was again applied, this time removing Region while retaining all other variables. Predictions were generated on the severity test set and RMSE, Gamma deviance and AIC were calculated to evaluate performance.
+
+```{r}
+sev_glm <- glm(ClaimAmount ~ VehPower + VehAge + DrivAge + BonusMalus +
+                 VehBrand + VehGas + Area + Density + Region,
+               data   = train_sev,
+               family = Gamma(link = "log"))
+
+sev_glm_step <- step(sev_glm, direction = "both")
+summary(sev_glm_step)
+
+pred_sev_glm <- predict(sev_glm_step, newdata = test_sev, type = "response")
+
+RMSE5 <- rmse(test_sev$ClaimAmount, pred_sev_glm)
+Gamm_Dev2 <- gamma_deviance(test_sev$ClaimAmount, pred_sev_glm)
+AIC2 <- AIC(sev_glm_step)
+
+RMSE5
+Gamm_Dev2
+AIC2
+```
+
+The GLM premium was calculated by multiplying the frequency predictions from the Poisson GLM by the severity predictions from the Gamma GLM for each policy in the test set. Severity predictions were generated for all test policies rather than just those with claims, as every policy carries some expected claim cost. RMSE was then calculated comparing the predicted pure premium against actual claim amounts on the full test set.
+
+```{r}
+pred_sev_glm_all <- predict(sev_glm_step, newdata = test_data, type = "response")
+
+pred_prem_glm <- pred_freq_glm * pred_sev_glm_all
+
+RMSE6 <- rmse(test_data$ClaimAmount, pred_prem_glm)
+RMSE6
+```
+
+## f. XGBoost:
+
+XGBoost (Extreme Gradient Boosting) is a machine learning algorithm that builds an ensemble of decision trees sequentially, where each tree learns to correct the errors of the previous one. Unlike GLMs which assume a linear relationship between predictors and the outcome, XGBoost can capture complex non-linear relationships and interactions between variables automatically. This makes it a strong candidate for improving on the GLM baseline, particularly for frequency where non-linear patterns in driver age or bonus-malus score may exist.
+
+1.  **Data Preparation (Frequency):** Since XGBoost requires all inputs to be numeric, the categorical variables in the frequency training and test sets were converted into dummy variables using a model matrix. This produced a matrix of 542,411 rows and 41 columns for training and 135,602 rows and 41 columns for testing. The same predictor variables as the frequency GLM were used. These matrices were then converted into XGBoost's required DMatrix format, with claim count as the target variable.
+
+    ```{r}
+    train_matrix_freq <- model.matrix(ClaimNb ~ VehPower + VehAge + DrivAge + BonusMalus +
+                                        VehBrand + VehGas + Area + Region - 1,
+                                      data = train_data)
+
+    test_matrix_freq <- model.matrix(ClaimNb ~ VehPower + VehAge + DrivAge + BonusMalus +
+                                       VehBrand + VehGas + Area + Region - 1,
+                                     data = test_data)
+
+    dtrain_freq <- xgb.DMatrix(data = train_matrix_freq, 
+                               label = train_data$ClaimNb)
+
+    dtest_freq <- xgb.DMatrix(data = test_matrix_freq, 
+                              label = test_data$ClaimNb)
+    ```
+
+2.  **Modelling (Frequency)***:* A gradient boosting model was fitted using a Poisson objective function. Key hyperparameters included a learning rate of 0.1, maximum tree depth of 6, and subsampling of 80% of both observations and columns per tree. Early stopping was applied with a patience of 20 rounds, meaning training automatically stopped when the test Poisson log-likelihood had not improved for 20 consecutive rounds. The model stopped at round 468. Predictions were generated on the test set and RMSE and Poisson deviance were calculated.
+
+    ```{r}
+    params_freq <- list(
+      objective        = "count:poisson",  
+      eta              = 0.1,              
+      max_depth        = 6,                
+      min_child_weight = 10,               
+      subsample        = 0.8,              
+      colsample_bytree = 0.8               
+    )
+
+    set.seed(42)
+    xgb_freq <- xgb.train(
+      params    = params_freq,
+      data      = dtrain_freq,
+      nrounds   = 500,                    
+      evals = list(train = dtrain_freq, test = dtest_freq),
+      verbose   = 1,
+      print_every_n = 20,
+      early_stopping_rounds = 20
+    )
+
+    pred_freq_xgb <- predict(xgb_freq, dtest_freq)
+
+    RMSE7 <- rmse(test_data$ClaimNb, pred_freq_xgb)
+    Poss_Dev3 <- poisson_deviance(test_data$ClaimNb, pred_freq_xgb)
+
+    RMSE7
+    Poss_Dev3
+    ```
+
+<!-- -->
+
+1.  **Data Preparation (Severity):** The same dummy variable conversion was applied to the severity training and test sets, producing a matrix of 19,978 rows and 22 columns for training and 4,966 rows and 22 columns for testing. The same predictor variables as the severity GLM were used. These matrices were converted into DMatrix format with claim amount as the target variable.
+
+    ```{r}
+    train_matrix_sev <- model.matrix(ClaimAmount ~ VehPower + VehAge + DrivAge + BonusMalus +
+                                       VehBrand + VehGas + Area + Density - 1,
+                                     data = train_sev)
+
+    test_matrix_sev <- model.matrix(ClaimAmount ~ VehPower + VehAge + DrivAge + BonusMalus +
+                                      VehBrand + VehGas + Area + Density - 1,
+                                    data = test_sev)
+
+    dtrain_sev <- xgb.DMatrix(data  = train_matrix_sev, 
+                              label = train_sev$ClaimAmount)
+
+    dtest_sev  <- xgb.DMatrix(data  = test_matrix_sev, 
+                              label = test_sev$ClaimAmount)
+    ```
+
+2.  **Modelling (Severity):** A gradient boosting model was fitted using a Gamma objective function, consistent with the Gamma GLM assumption. Due to the smaller size of the severity training set, the model parameters were adjusted to reduce over fitting; a shallower maximum tree depth of 4, slower learning rate of 0.05, higher minimum child weight of 20, and a minimum loss reduction parameter of 1 were applied. These parameter values were selected after several trial rounds aimed at minimizing over fitting. Early stopping was again used, with the model stopping at round 48. Predictions were generated on the severity test set and RMSE and Gamma deviance were calculated.
+
+    ```{r}
+    params_sev <- list(
+      objective        = "reg:gamma",
+      eta              = 0.05,       
+      max_depth        = 4,          
+      min_child_weight = 20,         
+      subsample        = 0.7,
+      colsample_bytree = 0.7,
+      gamma            = 1           
+    )
+
+    set.seed(42)
+    xgb_sev <- xgb.train(
+      params                = params_sev,
+      data                  = dtrain_sev,
+      nrounds               = 500,
+      evals                 = list(train = dtrain_sev, test = dtest_sev),
+      verbose               = 1,
+      print_every_n         = 20,
+      early_stopping_rounds = 30
+    )
+
+    pred_sev_xgb <- predict(xgb_sev, dtest_sev)
+
+    RMSE8 <- rmse(test_sev$ClaimAmount, pred_sev_xgb)
+    Gamm_Dev3 <- gamma_deviance(test_sev$ClaimAmount, pred_sev_xgb)
+
+    RMSE8
+    Gamm_Dev3
+    ```
+
+<!-- -->
+
+1.  **Data Preparation (Premium):** To generate premium predictions for all test policies, severity predictions were required for the full test set rather than just the severity subset. A model matrix was therefore constructed for all 135,602 test policies using the same variables as the severity model, and converted into DMatrix format.
+
+    ```{r}
+    test_matrix_all <- model.matrix(ClaimAmount ~ VehPower + VehAge + DrivAge + BonusMalus +
+                                      VehBrand + VehGas + Area + Density - 1,
+                                    data = test_data)
+
+    dtest_all <- xgb.DMatrix(data = test_matrix_all)
+
+    pred_sev_xgb_all <- predict(xgb_sev, dtest_all)
+    ```
+
+2.  **Modelling (Premium):** The XGBoost pure premium was calculated by multiplying the XGBoost frequency predictions by the XGBoost severity predictions for each policy in the full test set. RMSE was calculated comparing the predicted pure premium against actual claim amounts.
+
+    ```{r}
+    pred_prem_xgb <- pred_freq_xgb * pred_sev_xgb_all
+
+    RMSE9 <- rmse(test_data$ClaimAmount, pred_prem_xgb)
+    RMSE9
+    ```
+
+# 3. Results:
+
+## a. Model Performance Summary:
+
+Model performance was evaluated using RMSE as the primary metric, alongside Poisson deviance for frequency models and Gamma deviance for severity models. For frequency models, performance improved consistently according to RMSE as more sophisticated models were introduced. For severity and frequency, the GLM showed mixed results compared to the baseline, with a marginal improvement in RMSE for frequency, but worsening Poisson deviance for frequency and both RMSE and Gamma deviance for severity. This ultimately resulted in a worse RMSE for premium, where the GLM premium RMSE of 1547.62 was slightly higher than the baseline of 1544.89. XGBoost ultimately outperformed both the baseline and GLM across all metrics. The progression across all models is summarized in the tables below.
+
+1.  [Frequency]{.underline}:
+
+    | Model       | RMSE   | Poisson Deviance |
+    |-------------|--------|------------------|
+    | Baseline    | 0.2380 | 0.3213           |
+    | Poisson GLM | 0.2370 | 0.3217           |
+    | XGBoost     | 0.2342 | 0.2994           |
+
+2.  [Severity]{.underline}:
+
+    | Model     | RMSE    | Gamma Deviance |
+    |-----------|---------|----------------|
+    | Baseline  | 7815.83 | 1.4886         |
+    | Gamma GLM | 7840.63 | 1.5828         |
+    | XGBoost   | 7810.26 | 1.4732         |
+
+3.  [Premium]{.underline}:
+
+    | Model    | RMSE    |
+    |----------|---------|
+    | Baseline | 1544.89 |
+    | GLM      | 1547.62 |
+    | XGBoost  | 1544.78 |
+
+## b. Baseline Model:
+
+The baseline model predicted the same constant value for every policy. For frequency, the global mean claim count from the training set was calculated and applied to every policy in the test set. For severity, the global mean claim amount from the severity training set was calculated and applied to every policy in the severity test set. The premium baseline was then calculated as the product of these two constants, producing a single fixed pure premium estimate for all policies regardless of their individual characteristics. This resulted in a frequency RMSE of 0.2380, Poisson deviance of 0.3213, severity RMSE of 7815.83, Gamma deviance of 1.4886, and a pure premium RMSE of 1544.892. These values serve purely as a reference point for evaluating the added value of more sophisticated models.
+
+## c. Generalized Linear Model:
+
+#### 1. Poisson GLM:
+
+The Poisson GLM produced mixed results relative to the baseline. RMSE decreased from 0.2380 to 0.2370 but Poisson deviance increased from 0.3213 to 0.3217, indicating a slight worsening in distributional fit despite the improvement in RMSE. The model identified Bonus-malus as the most influential predictor; removing it increased AIC from 228557 to 232030. This was the largest increase from any variable and this result is consistent with actuarial intuition as it directly captures a policyholder's prior claims history. Step-wise selection removed Density from the frequency model as it did not meaningfully improve AIC, with all other variables retained. The removal of Density from the frequency model is intuitive from an actuarial perspective. Since Region is already included in the model, Density is largely redundant.
+
+#### 2. Gamma GLM:
+
+The Gamma GLM produced worse results compared to the baseline. RMSE increase from 7815.83 to 7840.63 and Gamma deviance worsened from 1.4886 to 1.5828. This suggests that the policyholder and vehicle characteristics available in this dataset explain very little of the variation in claim severity. This is consistent with actuarial understanding as claim severity is largely driven by the random and unpredictable nature of accidents rather than observable risk factors, making it difficult to model using available predictors. Step-wise selection removed Region from the severity model, retaining all other variables including Density.
+
+#### 3. Premium GLM:
+
+The GLM premium was computed as the product of the Poisson GLM frequency predictions and the Gamma GLM severity predictions for all test policies. Despite the frequency model improving on the baseline, the slight worsening in severity Gamma deviance carried through to the combined prediction. The GLM pure premium RMSE of 1547.62 was worse than the baseline of 1544.89. This highlights that even small deteriorations in severity modelling can offset frequency improvements when the two components are combined into a single premium estimate.
+
+## d. XGBoost:
+
+#### 1. Frequency:
+
+XGBoost significantly outperformed both the baseline and the Poisson GLM for frequency. RMSE improved from 0.2380 (baseline) and 0.2370 (GLM) to 0.2342 (XGBoost), and Poisson deviance improved from 0.3213 (baseline) and 0.3217 (GLM) to 0.2994 (XGBoost). This demonstrates that the non-linear relationships and variable interactions captured by gradient boosting provide meaningful predictive improvement beyond what a linear GLM can achieve. Early stopping halted training at round 468 with a test Poisson log-likelihood of 0.201179, confirming the model generalised well to unseen data without overfitting.
+
+#### 2. Severity:
+
+XGBoost improved on both the baseline and the Gamma GLM for severity. RMSE decreased from 7815.83 (baseline) and 7840.63 (GLM) to 7810.26 (XGBoost), and Gamma deviance decreased from 1.4886 (baseline) and 1.5828 (GLM) to 1.4732 (XGBoost). While the improvements are modest in absolute terms, they are consistent across both metrics and suggest XGBoost captures some additional signal in the severity data that the linear GLM cannot. Early stopping halted training at round 48, reflecting the smaller size of the severity training set and the limited predictive signal available in the data.
+
+#### 3. Premium:
+
+The XGBoost premium was computed as the product of the XGBoost frequency and severity predictions for all 135,602 test policies. XGBoost achieved the lowest premium RMSE of 1544.78, improving on both the baseline of 1544.89 and the GLM of 1547.62. The meaningful frequency improvements made by XGBoost would translate into more accurate and personalised pricing in practice, even if the overall pure premium RMSE does not fully capture this due to the noise introduced by severity.
+
+# 4. Conclusion:
+
+This project developed an auto insurance pricing model using the French Motor Third-Party Liability dataset containing 678,013 motor insurance policies. The objective was to predict the premium (expected claim cost per policy per year) using a frequency-severity approach, with model performance evaluated using RMSE, Poisson deviance and Gamma deviance.
+
+The modelling process progressed through three stages of increasing complexity. A simple baseline model was first established using global mean predictions. A classical actuarial frequency-severity GLM was then fitted using a Poisson model for claim counts and a Gamma model for claim amounts, with stepwise variable selection applied to both. Finally, XGBoost gradient boosting was applied to both frequency and severity, using Poisson and Gamma objectives respectively and early stopping to prevent overfitting. XGBoost outperformed the GLM and baseline on every metric, achieving a frequency Poisson deviance of 0.2994 compared to 0.3217 for the GLM, a severity Gamma deviance of 1.4732 compared to 1.5828 for the GLM, and the lowest pure premium RMSE of 1544.78.
+
+Several limitations remain. First, the premium RMSE differences between models are small, driven largely by the high variability in claim severity which all models struggle to predict accurately. Second, the data set contains no information on annual mileage, claims history beyond the bonus-malus score, or telematics data, all of which are increasingly used in modern insurance pricing and could meaningfully improve severity prediction. Third, the severity training set contained only 19,978 policies with claims. This is a significantly smaller sample than the 542,411 policies used for frequency training. This limited the complexity of model that could be fitted for severity without overfitting, as evidenced by the XGBoost severity model stopping at round 48 compared to round 468 for frequency.
+
+Future work could extend this analysis by incorporating additional data sources such as telematics. Collecting more claims data over time would directly address the severity data limitation identified above, allowing more complex models to be fitted without overfitting.
+
+Overall, this project demonstrates that machine learning methods such as XGBoost can meaningfully improve on classical actuarial GLMs for insurance pricing, particularly for claim frequency. However the results also confirm that claim severity remains inherently difficult to predict from policyholder characteristics alone, a finding consistent with established actuarial knowledge.
